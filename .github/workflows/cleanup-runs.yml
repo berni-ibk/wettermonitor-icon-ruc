@@ -1,1 +1,110 @@
 
+name: Alte Wetterkarten-Runs bereinigen
+
+on:
+  schedule:
+    - cron: '30 3 * * *'
+
+  workflow_dispatch:
+    inputs:
+      testlauf:
+        description: 'Nur anzeigen, noch nichts löschen'
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Alte abgeschlossene Runs prüfen und löschen
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const workflow_id = 'icon-ruc-test.yml';
+            const retentionDays = 3;
+
+            const dryRun =
+              context.eventName === 'workflow_dispatch'
+                ? context.payload.inputs.testlauf !== 'false'
+                : false;
+
+            const cutoff =
+              Date.now() - retentionDays * 86400000;
+
+            const runs = await github.paginate(
+              github.rest.actions.listWorkflowRuns,
+              {
+                owner,
+                repo,
+                workflow_id,
+                status: 'completed',
+                per_page: 100
+              }
+            );
+
+            const oldRuns = runs.filter(run =>
+              new Date(run.created_at).getTime() < cutoff
+            );
+
+            core.info(
+              `Gefunden: ${runs.length} abgeschlossene Runs`
+            );
+
+            core.info(
+              `Älter als ${retentionDays} Tage: ${oldRuns.length}`
+            );
+
+            core.info(
+              `Testmodus: ${dryRun}`
+            );
+
+            let deleted = 0;
+            let errors = 0;
+
+            for (const run of oldRuns) {
+              if (dryRun) {
+                core.info(
+                  `Würde löschen: #${run.run_number} (${run.created_at})`
+                );
+                continue;
+              }
+
+              try {
+                await github.rest.actions.deleteWorkflowRun({
+                  owner,
+                  repo,
+                  run_id: run.id
+                });
+
+                deleted++;
+
+                core.info(
+                  `Gelöscht: #${run.run_number}`
+                );
+              } catch (error) {
+                errors++;
+
+                core.warning(
+                  `Run #${run.run_number}: ${error.message}`
+                );
+              }
+            }
+
+            core.info(
+              `Ergebnis: ${deleted} gelöscht, ${errors} Fehler`
+            );
+
+            if (errors > 0) {
+              core.setFailed(
+                `${errors} Runs konnten nicht gelöscht werden.`
+              );
+            }
