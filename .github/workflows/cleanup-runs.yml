@@ -1,14 +1,15 @@
 
 name: Alte Wetterkarten-Runs bereinigen
 
-on:
+"on":
   schedule:
-    - cron: '30 3 * * *'
+    - cron: "37 3 * * *"
 
   workflow_dispatch:
     inputs:
       testlauf:
-        description: 'Nur anzeigen, noch nichts löschen'
+        description: "Nur prüfen, nichts löschen"
+        required: true
         type: boolean
         default: true
 
@@ -18,10 +19,11 @@ permissions:
 
 jobs:
   cleanup:
+    name: Abgeschlossene Runs bereinigen
     runs-on: ubuntu-latest
 
     steps:
-      - name: Alte abgeschlossene Runs prüfen und löschen
+      - name: Alte Runs prüfen oder löschen
         uses: actions/github-script@v8
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -29,12 +31,12 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
 
-            const workflow_id = 'icon-ruc-test.yml';
+            const workflow_id = "icon-ruc-test.yml";
             const retentionDays = 3;
 
             const dryRun =
-              context.eventName === 'workflow_dispatch'
-                ? context.payload.inputs.testlauf !== 'false'
+              context.eventName === "workflow_dispatch"
+                ? context.payload.inputs.testlauf !== "false"
                 : false;
 
             const cutoff =
@@ -46,26 +48,18 @@ jobs:
                 owner,
                 repo,
                 workflow_id,
-                status: 'completed',
+                status: "completed",
                 per_page: 100
               }
             );
 
-            const oldRuns = runs.filter(run =>
-              new Date(run.created_at).getTime() < cutoff
+            const oldRuns = runs.filter(
+              run => new Date(run.created_at).getTime() < cutoff
             );
 
-            core.info(
-              `Gefunden: ${runs.length} abgeschlossene Runs`
-            );
-
-            core.info(
-              `Älter als ${retentionDays} Tage: ${oldRuns.length}`
-            );
-
-            core.info(
-              `Testmodus: ${dryRun}`
-            );
+            core.info("Abgeschlossene Runs: " + runs.length);
+            core.info("Älter als 3 Tage: " + oldRuns.length);
+            core.info("Testmodus: " + dryRun);
 
             let deleted = 0;
             let errors = 0;
@@ -73,7 +67,8 @@ jobs:
             for (const run of oldRuns) {
               if (dryRun) {
                 core.info(
-                  `Würde löschen: #${run.run_number} (${run.created_at})`
+                  "Würde löschen: #" + run.run_number +
+                  " (" + run.created_at + ")"
                 );
                 continue;
               }
@@ -88,23 +83,25 @@ jobs:
                 deleted++;
 
                 core.info(
-                  `Gelöscht: #${run.run_number}`
+                  "Gelöscht: #" + run.run_number
                 );
               } catch (error) {
                 errors++;
 
                 core.warning(
-                  `Run #${run.run_number}: ${error.message}`
+                  "Run #" + run.run_number +
+                  ": " + error.message
                 );
               }
             }
 
             core.info(
-              `Ergebnis: ${deleted} gelöscht, ${errors} Fehler`
+              "Gelöscht: " + deleted +
+              ", Fehler: " + errors
             );
 
             if (errors > 0) {
               core.setFailed(
-                `${errors} Runs konnten nicht gelöscht werden.`
+                errors + " Runs konnten nicht gelöscht werden."
               );
             }
