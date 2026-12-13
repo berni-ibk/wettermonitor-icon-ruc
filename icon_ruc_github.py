@@ -4,7 +4,7 @@
 # + echte interpolierte Modellwerte für Klick-Popups
 # Ausführung auf GitHub Actions (keine Colab-Abhängigkeit)
 # ============================================================
-import sys, subprocess, importlib.util, re, json, bz2, gc, shutil, hashlib, html
+import sys, subprocess, importlib.util, re, json, gc, shutil, hashlib, html
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, unquote
@@ -49,15 +49,13 @@ POINT_LOCATIONS = {
     },
 }
 DWD_ROOT = 'https://opendata.dwd.de/weather/nwp/v1/m/icon-d2-ruc/p/'
-GRID_URL = 'https://opendata.dwd.de/weather/lib/cdo/icon_grid_0047_R19B07_L.nc.bz2'
 OUT = Path('output')
 TMP = Path('temp')
 CACHE = Path('cache')
 for folder in (OUT,TMP,CACHE): folder.mkdir(parents=True,exist_ok=True)
-for p in OUT.iterdir():
+for p in ([] if "--grid-only" in sys.argv else OUT.iterdir()):
     if p.is_file(): p.unlink()
 GRIB = TMP/'daten.grib2'
-GRID_BZ2 = TMP/'grid.nc.bz2'
 GRID_NC = TMP/'grid.nc'
 PARAMS = {
  'temperature_2m':{'dwd':'T_2M','name':'Temperatur 2 m','unit':'°C','short_names':('2t','T_2M'),'limits':(-5,25),'cmap':'turbo','legend':'icon_d2_ruc_legende.png','decimals':1},
@@ -122,41 +120,106 @@ def download(url, path, limit_mb):
         path.unlink(missing_ok=True)
         raise
 
-cache_id=hashlib.sha256(f'{LON_MIN}_{LON_MAX}_{LAT_MIN}_{LAT_MAX}_{GRID_MARGIN}_{GRID_URL}'.encode()).hexdigest()[:16]
-GRID_CACHE=CACHE/f'tirol_grid_{cache_id}.npz'
-def create_grid_cache():
-    print('Gitter herunterladen (nur wenn noch nicht im Colab-Cache) ...')
-    try:
-        download(GRID_URL,GRID_BZ2,250)
-        unpacked=0
-        with bz2.open(GRID_BZ2,'rb') as src, open(GRID_NC,'wb') as dst:
-            while True:
-                b=src.read(1024*1024)
-                if not b: break
-                unpacked+=len(b)
-                if unpacked>600*1024**2: raise RuntimeError('Entpacktes Gitter zu groß')
-                dst.write(b)
-        with Dataset(GRID_NC) as ds:
-            uuid=str(ds.getncattr('uuidOfHGrid')).replace('-','').lower()
-            all_lon=np.degrees(np.asarray(ds.variables['clon'][:]).ravel())
-            all_lat=np.degrees(np.asarray(ds.variables['clat'][:]).ravel())
-        mask=( (all_lon>=LON_MIN-GRID_MARGIN) & (all_lon<=LON_MAX+GRID_MARGIN) &
-               (all_lat>=LAT_MIN-GRID_MARGIN) & (all_lat<=LAT_MAX+GRID_MARGIN) )
-        idx=np.where(mask)[0]
-        if len(idx)<100: raise RuntimeError('Gitter unvollständig')
-        np.savez_compressed(GRID_CACHE,indices=idx.astype('int32'),lon=all_lon[idx],lat=all_lat[idx],grid_uuid=np.array(uuid),total_points=np.array(len(all_lon)))
-    finally:
-        GRID_BZ2.unlink(missing_ok=True)
-        GRID_NC.unlink(missing_ok=True)
+import tarfile
+import time
 
-if not GRID_CACHE.exists(): create_grid_cache()
-else: print('Vorhandener Tirol-Gittercache wird verwendet.')
-with np.load(GRID_CACHE) as d:
-    grid_indices=d['indices'].astype('int64')
-    lon=d['lon'].astype('float64')
-    lat=d['lat'].astype('float64')
-    grid_uuid=str(d['grid_uuid'].item())
-    total_points=int(d['total_points'].item())
+GRID_UUID = 'c6b12daa91ad64045b26c1b6452a2a20'
+GRID_SIZE = 542040
+GRID_NAME = 'icon_grid_0047_R19B07_L.nc'
+GRID_URL = 'https://icon-downloads.mpimet.mpg.de/grids/public/edzw/' + GRID_NAME
+ARCHIVE_URL = ('https://swift.dkrz.de/v1/dkrz_4d992e1b-f237-4258-a2bc-138ca6a1cf59/'
+               'icon-model-use-cases/nwp-local-R19B07.tar.bz2')
+GRID_CACHE = CACHE/'tirol_grid_0047.npz'
+BUNDLED = Path(__file__).resolve().with_name(GRID_CACHE.name)
+REGION = np.array([LON_MIN,LON_MAX,LAT_MIN,LAT_MAX,GRID_MARGIN])
+
+def read_cache(path):
+    with np.load(path,allow_pickle=False) as d:
+        if not np.array_equal(d['region'],REGION):
+            raise ValueError('Kartenausschnitt geändert')
+        idx=d['indices'].astype('int64')
+        x=d['lon'].astype('float64')
+        y=d['lat'].astype('float64')
+        uid=str(d['grid_uuid'].item())
+        count=int(d['total_points'].item())
+    if uid!=GRID_UUID or count!=GRID_SIZE:
+        raise ValueError('Falsches ICON-Gitter')
+    if (idx.ndim!=1 or idx.shape!=x.shape or x.shape!=y.shape or len(idx)<100
+        or idx.min()<0 or idx.max()>=count or not np.all(np.diff(idx)>0)
+        or not np.isfinite(x).all() or not np.isfinite(y).all()
+        or not (LON_MIN-GRID_MARGIN<=x.min()<LON_MIN<LON_MAX<x.max()<=LON_MAX+GRID_MARGIN)
+        or not (LAT_MIN-GRID_MARGIN<=y.min()<LAT_MIN<LAT_MAX<y.max()<=LAT_MAX+GRID_MARGIN)):
+        raise ValueError('Tirol-Gitter unvollständig')
+    return idx,x,y,uid,count
+
+def from_archive():
+    # Nur die benötigte Datei lesen. Keine Archivpfade auf der Platte anlegen.
+    target='nwp-local-R19B07/grids/'+GRID_NAME
+    with requests.get(ARCHIVE_URL,stream=True,timeout=(30,120)) as response:
+        response.raise_for_status()
+        response.raw.decode_content=True
+        with tarfile.open(fileobj=response.raw,mode='r|bz2',bufsize=1024*1024) as archive:
+            for member in archive:
+                if member.name.removeprefix('./')!=target:
+                    continue
+                if not member.isfile() or not 0<member.size<=600*1024**2:
+                    raise ValueError('Ungültiger Gittereintrag')
+                with archive.extractfile(member) as src, GRID_NC.open('wb') as dst:
+                    shutil.copyfileobj(src,dst,1024*1024)
+                return
+    raise ValueError('Gitter fehlt im ICON-Archiv')
+
+def make_cache():
+    with Dataset(str(GRID_NC)) as ds:
+        uid=str(ds.getncattr('uuidOfHGrid')).replace('-','').lower()
+        x=np.degrees(np.asarray(ds.variables['clon'][:]).ravel())
+        y=np.degrees(np.asarray(ds.variables['clat'][:]).ravel())
+    if uid!=GRID_UUID or x.size!=GRID_SIZE or y.size!=GRID_SIZE:
+        raise ValueError(f'Gitter passt nicht zu ICON-D2-RUC: {uid}, {x.size} Punkte')
+    idx=np.flatnonzero((x>=LON_MIN-GRID_MARGIN)&(x<=LON_MAX+GRID_MARGIN)&
+                       (y>=LAT_MIN-GRID_MARGIN)&(y<=LAT_MAX+GRID_MARGIN))
+    part=GRID_CACHE.with_suffix('.part.npz')
+    try:
+        np.savez_compressed(part,indices=idx.astype('int32'),lon=x[idx],lat=y[idx],
+                            grid_uuid=uid,total_points=x.size,region=REGION)
+        result=read_cache(part)
+        part.replace(GRID_CACHE)
+        return result
+    finally:
+        part.unlink(missing_ok=True)
+
+def get_grid():
+    for path in (BUNDLED,GRID_CACHE):
+        if path.is_file():
+            try:
+                result=read_cache(path)
+                print('Verwende geprüftes Tirol-Gitter:',path)
+                return result
+            except Exception as exc:
+                print('Gitterdatei verworfen:',path,exc)
+    for source in (GRID_URL,GRID_URL,ARCHIVE_URL):
+        try:
+            print('Lade ICON-Gitter:',source,flush=True)
+            if source==ARCHIVE_URL:
+                from_archive()
+            else:
+                download(source,GRID_NC,600)
+            return make_cache()
+        except Exception as exc:
+            print('Gitterabruf fehlgeschlagen:',repr(exc),flush=True)
+            if source==ARCHIVE_URL:
+                raise RuntimeError('Beide Gitterquellen fehlgeschlagen. Siehe Protokoll oben.') from exc
+            time.sleep(2)
+        finally:
+            GRID_NC.unlink(missing_ok=True)
+
+grid_indices,lon,lat,grid_uuid,total_points=get_grid()
+if '--grid-only' in sys.argv:
+    if not BUNDLED.exists():
+        shutil.copyfile(GRID_CACHE,BUNDLED)
+    read_cache(BUNDLED)
+    print('Geprüftes Gitter für das Repository:',BUNDLED)
+    sys.exit(0)
 print('ICON-Gitterpunkte für Tirol:',len(lon))
 
 r=requests.get(DWD_ROOT+'T_2M/r/',timeout=30)
