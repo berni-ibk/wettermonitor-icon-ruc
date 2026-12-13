@@ -55,7 +55,25 @@ CACHE = Path('cache')
 for folder in (OUT,TMP,CACHE): folder.mkdir(parents=True,exist_ok=True)
 for p in ([] if "--grid-only" in sys.argv else OUT.iterdir()):
     if p.is_file(): p.unlink()
-GRIB = TMP/'daten.grib2'
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from threading import local
+from tempfile import TemporaryDirectory
+worker=local()
+def fetch_hour(url,path):
+    if not hasattr(worker,'session'):
+        worker.session=requests.Session()
+    for attempt in range(3):
+        try:
+            return download(url,path,20)
+        except requests.RequestException as exc:
+            status=exc.response.status_code if exc.response is not None else None
+            if attempt==2 or status not in (None,408,429,500,502,503,504):
+                raise
+            wait=exc.response.headers.get('Retry-After','') if status else ''
+            if wait and (not wait.isdigit() or int(wait)>90): raise
+            time.sleep(max(int(wait or 0),2**(attempt+1)))
+
 GRID_NC = TMP/'grid.nc'
 PARAMS = {
  'temperature_2m':{'dwd':'T_2M','name':'Temperatur 2 m','unit':'°C','short_names':('2t','T_2M'),'limits':(-5,25),'cmap':'turbo','legend':'icon_d2_ruc_legende.png','decimals':1},
@@ -104,7 +122,7 @@ def get_norm(param):
 def download(url, path, limit_mb):
     total=0
     try:
-        with requests.get(url,stream=True,timeout=(30,120)) as r:
+        with worker.session.get(url,stream=True,timeout=(30,120)) as r:
             r.raise_for_status()
             if int(r.headers.get('Content-Length','0')) > limit_mb*1024**2:
                 raise RuntimeError('Download überschreitet Größenlimit')
@@ -126,7 +144,6 @@ import time
 GRID_UUID = 'c6b12daa91ad64045b26c1b6452a2a20'
 GRID_SIZE = 542040
 GRID_NAME = 'icon_grid_0047_R19B07_L.nc'
-GRID_URL = 'https://icon-downloads.mpimet.mpg.de/grids/public/edzw/' + GRID_NAME
 ARCHIVE_URL = ('https://swift.dkrz.de/v1/dkrz_4d992e1b-f237-4258-a2bc-138ca6a1cf59/'
                'icon-model-use-cases/nwp-local-R19B07.tar.bz2')
 GRID_CACHE = CACHE/'tirol_grid_0047.npz'
@@ -197,19 +214,15 @@ def get_grid():
                 return result
             except Exception as exc:
                 print('Gitterdatei verworfen:',path,exc)
-    for source in (GRID_URL,GRID_URL,ARCHIVE_URL):
+    for attempt in range(2):
         try:
-            print('Lade ICON-Gitter:',source,flush=True)
-            if source==ARCHIVE_URL:
-                from_archive()
-            else:
-                download(source,GRID_NC,600)
+            print('Lade ICON-Gitter vom DKRZ:',ARCHIVE_URL,flush=True)
+            from_archive()
             return make_cache()
         except Exception as exc:
-            print('Gitterabruf fehlgeschlagen:',repr(exc),flush=True)
-            if source==ARCHIVE_URL:
-                raise RuntimeError('Beide Gitterquellen fehlgeschlagen. Siehe Protokoll oben.') from exc
-            time.sleep(2)
+            if attempt: raise
+            print('Gitterabruf fehlgeschlagen:',repr(exc))
+            time.sleep(3)
         finally:
             GRID_NC.unlink(missing_ok=True)
 
@@ -303,32 +316,15 @@ def encode_values_png(values,valid,filename):
     rgba[:,:,1]=(pixels&255).astype(np.uint8)
     rgba[:,:,2]=0
     rgba[:,:,3]=255
-    Image.fromarray(rgba,'RGBA').save(filename,optimize=True)
+    Image.fromarray(rgba,'RGBA').save(filename,compress_level=3)
 
 def point_values(values, valid, param):
     """Interpolierte Modellwerte an den beiden Archiv-Standorten."""
     if np.count_nonzero(valid) < 100:
         return {}
 
-    lx, ly, lv = lon[valid], lat[valid], values[valid]
-    tri = mtri.Triangulation(lx, ly)
-
-    tri_lon = lx[tri.triangles]
-    tri_lat = ly[tri.triangles]
-    dx = np.diff(
-        np.concatenate([tri_lon, tri_lon[:, :1]], axis=1),
-        axis=1
-    ) * 111.32 * np.cos(np.radians((LAT_MIN + LAT_MAX) / 2))
-    dy = np.diff(
-        np.concatenate([tri_lat, tri_lat[:, :1]], axis=1),
-        axis=1
-    ) * 111.32
-
-    tri.set_mask(
-        np.max(np.sqrt(dx**2 + dy**2), axis=1) > 7
-    )
-
-    interp = mtri.LinearTriInterpolator(tri, lv)
+    tri,_,_=geometry(valid.tobytes())
+    interp=mtri.LinearTriInterpolator(tri,values[valid])
     decimals = int(PARAMS[param].get('decimals', 2))
     out = {}
 
@@ -362,22 +358,34 @@ def point_values(values, valid, param):
     return out
 
 
-def create_maps(values,valid,param,overlay_path,value_path):
-    if np.count_nonzero(valid)<100: raise RuntimeError('Zu wenige gültige Modellpunkte')
-    lx,ly,lv=lon[valid],lat[valid],values[valid]
+@lru_cache(maxsize=2)
+def geometry(mask):
+    valid=np.frombuffer(mask,dtype=np.bool_)
+    lx,ly=lon[valid],lat[valid]
     tri=mtri.Triangulation(lx,ly)
     tri_lon=lx[tri.triangles]
     tri_lat=ly[tri.triangles]
     dx=np.diff(np.concatenate([tri_lon,tri_lon[:,:1]],axis=1),axis=1)*111.32*np.cos(np.radians((LAT_MIN+LAT_MAX)/2))
     dy=np.diff(np.concatenate([tri_lat,tri_lat[:,:1]],axis=1),axis=1)*111.32
     tri.set_mask(np.max(np.sqrt(dx**2+dy**2),axis=1)>7)
-    interp=mtri.LinearTriInterpolator(tri,lv)
-    rendered=np.ma.asarray(interp(XX,YY))
+    find=tri.get_trifinder()
+    return tri,find(XX,YY),find(VX,VY)
+
+def sample_planes(coeff,ids,x,y):
+    # Gleiche lineare Ebenengleichung wie bei Matplotlib, unveränderte Pixelzentren.
+    z=coeff[ids,0]*x + coeff[ids,1]*y + coeff[ids,2]
+    return np.ma.array(z,mask=(ids<0)|~np.isfinite(z))
+
+def create_maps(values,valid,param,overlay_path,value_path):
+    if np.count_nonzero(valid)<100: raise RuntimeError('Zu wenige gültige Modellpunkte')
+    tri,big,small=geometry(valid.tobytes())
+    coeff=tri.calculate_plane_coefficients(values[valid])
+    rendered=sample_planes(coeff,big,XX,YY)
     render_valid=~np.ma.getmaskarray(rendered)&np.isfinite(rendered.filled(np.nan))
     cfg=PARAMS[param]
     cmap=get_cmap(param)
     norm=get_norm(param)
-    rgba=np.uint8(cmap(norm(rendered.filled(cfg['limits'][0])))*255)
+    rgba=cmap(norm(rendered.filled(cfg['limits'][0])),bytes=True)
     # Alpha aus der Colormap erhalten: bei Bewölkung entspricht er der Wolkendeckung.
     rgba[:,:,3]=np.where(render_valid,rgba[:,:,3],0).astype(np.uint8)
     # Beim Niederschlag bleiben trockene Flächen transparent:
@@ -391,15 +399,14 @@ def create_maps(values,valid,param,overlay_path,value_path):
     if param in ('precipitation','precipitation_sum'):
         n_visible=int(np.count_nonzero(rgba[:,:,3]))
         n_valid=int(np.count_nonzero(render_valid))
-        sample=tuple(int(v) for v in rgba[rgba[:,:,3]>0][0,:3]) if n_visible else None
+        sample=tuple(int(v) for v in rgba.reshape(-1,4)[np.argmax(rgba[:,:,3]>0),:3]) if n_visible else None
         print(f'    BLAUKONTROLLE {overlay_path.name}: {n_visible} sichtbare Niederschlags-Pixel / {n_valid} gueltige Pixel; Beispiel-RGB={sample}',flush=True)
-    Image.fromarray(rgba,'RGBA').save(overlay_path,optimize=True)
+    Image.fromarray(rgba,'RGBA').save(overlay_path,compress_level=3)
     del rgba,rendered
-    sampled=np.ma.asarray(interp(VX,VY))
+    sampled=sample_planes(coeff,small,VX,VY)
     sampled_good=~np.ma.getmaskarray(sampled)&np.isfinite(sampled.filled(np.nan))
     encode_values_png(sampled.filled(0),sampled_good,value_path)
-    del sampled,interp,tri
-    gc.collect()
+
 
 def create_legend(param):
     cfg=PARAMS[param]
@@ -422,6 +429,24 @@ def create_legend(param):
 
 def process_run(run):
     encoded=quote(run,safe='-T')
+    with TemporaryDirectory(dir=TMP) as folder:
+        pool=ThreadPoolExecutor(max_workers=4)
+        try:
+            jobs={}
+            # Letzte Stunde zuerst, damit fehlende Modellläufe früh auffallen.
+            for hour in [HOURS[-1],*HOURS[:-1]]:
+                for param,cfg in PARAMS.items():
+                    if param=='precipitation_sum': continue
+                    path=Path(folder)/f'{param}_{hour}.grib2'
+                    url=f'{DWD_ROOT}{cfg["dwd"]}/r/{encoded}/s/PT{hour:03d}H00M.grib2'
+                    jobs[param,hour]=(path,pool.submit(fetch_hour,url,path))
+                if hour==HOURS[-1]:
+                    for _,future in jobs.values(): future.result()
+            return render_run(run,jobs)
+        finally:
+            pool.shutdown(wait=True,cancel_futures=True)
+
+def render_run(run,jobs):
     run_utc=datetime.strptime(run,'%Y-%m-%dT%H:%M').replace(tzinfo=timezone.utc)
     result={}
     for param,cfg in PARAMS.items():
@@ -436,13 +461,13 @@ def process_run(run):
         cumulative_valid=None
         sum_frames=[]
         for hour in HOURS:
-            url=f'{DWD_ROOT}{cfg["dwd"]}/r/{encoded}/s/PT{hour:03d}H00M.grib2'
+            path,future=jobs[param,hour]
             print(f'  +{hour:02d} h:',end=' ',flush=True)
             try:
-                size=download(url,GRIB,20)
-                values,valid,step_type,start,end=read_grib(GRIB,param)
+                size=future.result()
+                values,valid,step_type,start,end=read_grib(path,param)
             finally:
-                GRIB.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             if param in ('precipitation','snowfall'):
                 if step_type!='accum' or end!=hour:
                     raise RuntimeError(f'Unerwartetes Niederschlagsintervall: {step_type} {start}-{end} h')
@@ -503,11 +528,15 @@ def process_run(run):
 
 selected_data=selected_run=None
 for run in runs[:8]:
-    print('\nPrüfe Modelllauf:',run)
+    stamp=datetime.strptime(run,'%Y-%m-%dT%H:%M').replace(tzinfo=timezone.utc)
+    if not timedelta(0)<=datetime.now(timezone.utc)-stamp<=timedelta(hours=8): continue
+    started=time.perf_counter()
+    print('Prüfe Modelllauf:',run)
     for old in OUT.iterdir():
         if old.is_file(): old.unlink()
     try:
         selected_data,selected_run=process_run(run)
+        print(f'Downloads und Karten: {time.perf_counter()-started:.1f} s')
         break
     except Exception as e:
         print('Modelllauf nicht vollständig:',type(e).__name__,str(e))
@@ -546,6 +575,6 @@ print('Gesamtgröße der Wetterdateien:',round(size/1024**2,2),'MB')
 print('Anzahl Ausgabedateien:',len(list(OUT.iterdir())))
 for param in PARAMS:
     print('\nVorschau',PARAMS[param]['name'],'+6 h')
-shutil.rmtree(TMP,ignore_errors=True)
+
 print(f'\n✅ Alle {27*len(PARAMS)} Karten und {27*len(PARAMS)} Wertebilder erstellt und geprüft.')
 print('Bereit zur vollständigen GitHub-Pages-Prüfung und Veröffentlichung.')
