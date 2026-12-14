@@ -1,8 +1,6 @@
 name: ICON-D2-RUC Wetterkarten
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '55 * * * *'
 permissions:
   contents: read
   pages: write
